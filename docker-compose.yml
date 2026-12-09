@@ -1,0 +1,23 @@
+services:
+  page-fill:
+    build: .
+    image: page-fill:local
+    ports:
+      - "8080:8080"
+    environment:
+      MAX_UPLOAD_BYTES: "536870912"
+      MAX_PAGES: "65536"
+      TMP_DIR: /var/tmp/ustar-fill
+    # The uploaded volume and the converted result live under /var/tmp,
+    # inside the container's writable layer. The free-space number shown in
+    # the UI is the container's view of that layer.
+    read_only: false
+    tmpfs:
+      - /tmp:size=16m
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz').read()"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
