@@ -1,16 +1,15 @@
 services:
-  page-fill:
+  volume-desk:
     build: .
-    image: page-fill:local
+    image: volume-desk:local
     ports:
       - "8080:8080"
     environment:
-      MAX_UPLOAD_BYTES: "536870912"
-      MAX_PAGES: "65536"
-      TMP_DIR: /var/tmp/ustar-fill
-    # The uploaded volume and the converted result live under /var/tmp,
-    # inside the container's writable layer. The free-space number shown in
-    # the UI is the container's view of that layer.
+      MAX_UPLOAD_BYTES: "1073741824"
+      TMP_DIR: /var/tmp/ustar-split
+    # Uploaded images live under /var/tmp inside the container's writable
+    # layer and are unlinked right after the scan; downloads pread from an
+    # already-open descriptor.  No volume mounts are needed.
     read_only: false
     tmpfs:
       - /tmp:size=16m

@@ -1,19 +1,20 @@
-"""Small WSGI application: upload a volume, convert it, hand back the result.
+"""Small WSGI app: upload a concatenated USTAR image, list its volumes,
+and hand back any intact volume or candidate range as original bytes.
 
 Design notes
 ------------
-* Standard library only; the app is a plain WSGI callable, so it runs under
-  wsgiref or any other WSGI server.
-* Uploads are streamed by a small multipart parser into an unlinked temp
-  file.  A page payload is never held in memory: scan seeks over headers,
-  conversion seeks and copies 1 MiB chunks.
-* The service is a single process.  Peak RSS during conversion and download
-  is bounded by one 1 MiB copy buffer plus socket buffers, independent of
-  the 64 MiB body in the sample volume.
-* A converted volume is only offered for download when it fits the free
-  space measured at conversion time.  Rejections come back as a structured
-  report naming the member and byte offset, and the upload is deleted; the
-  UI stays usable for another volume.
+* Standard library only; the app is a plain WSGI callable, so it runs
+  under wsgiref or any other WSGI server.
+* Uploads are streamed by a small multipart parser into a temp file; the
+  scan walks 512-byte headers and seeks over payloads; downloads pread
+  1 MiB chunks.  A 64 MiB body never touches the heap.
+* The service is a single process.  Peak RSS during listing and download
+  is bounded by one 1 MiB buffer plus socket buffers, independent of the
+  bodies inside the image.
+* Confirmed volumes are never re-split: an embedded TAR inside a payload
+  stays payload.  After a bad header, later 512-aligned offsets are
+  probed for candidate volumes; overlapping candidates are each
+  downloadable as exactly their own byte range.
 """
 
 import json
@@ -30,12 +31,12 @@ sys.path.insert(0, HERE)
 
 from app import multipart, tarvol  # noqa: E402
 
-APP_TITLE = "拓片卷 · 阅图补齐"
-MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_BYTES", str(512 * 1024 * 1024)))
-MAX_PAGES = int(os.environ.get("MAX_PAGES", "65536"))
-TMP_DIR = os.environ.get("TMP_DIR", "/tmp/ustar-fill")
+APP_TITLE = "交接镜像 · 分卷台"
+MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_BYTES", str(1024 * 1024 * 1024)))
+TMP_DIR = os.environ.get("TMP_DIR", "/tmp/ustar-split")
 JOB_TTL = int(os.environ.get("JOB_TTL_SECONDS", "1800"))
 CHUNK = 1 << 20
+
 
 def human_bytes(n):
     if n is None:
@@ -48,37 +49,16 @@ def human_bytes(n):
     return "%.1f TiB" % n
 
 
-def free_space(path):
-    try:
-        st = os.statvfs(path)
-        return st.f_bavail * st.f_frsize
-    except OSError:
-        return 1 << 50
-
-
-def _fsync_dir(path):
-    try:
-        fd = os.open(path, os.O_DIRECTORY)
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
-
-
 class Job:
-    __slots__ = ("id", "fd", "size", "pages", "free_bytes", "created",
-                 "expires")
+    """One uploaded image, kept as an open fd so downloads can pread."""
 
-    def __init__(self, job_id, fd, size, pages, free_bytes, expires):
+    __slots__ = ("id", "fd", "size", "ranges", "created", "expires")
+
+    def __init__(self, job_id, fd, size, ranges, expires):
         self.id = job_id
         self.fd = fd
         self.size = size
-        self.pages = pages
-        self.free_bytes = free_bytes
+        self.ranges = ranges          # token -> (start, end, filename)
         self.created = time.time()
         self.expires = expires
 
@@ -112,34 +92,6 @@ def take_job(job_id):
         return _jobs.get(job_id)
 
 
-def drop_job(job_id, job=None):
-    """Close job.fd exactly once: only if it is still the registered job."""
-    with _jobs_lock:
-        if job is None:
-            job = _jobs.pop(job_id, None)
-        elif _jobs.get(job_id) is job:
-            _jobs.pop(job_id, None)
-        else:
-            # A newer job replaced this id; leave the map alone, but the
-            # caller's own descriptor still needs closing.
-            pass
-    if job is not None:
-        job.close()
-
-
-# ---------------------------------------------------------------- conversion
-
-def inspect_upload(fd, size):
-    """Scan headers and resolve links. Returns (scan, order, sources, errors)."""
-    with os.fdopen(os.dup(fd), "rb", buffering=0) as f:
-        sc = tarvol.scan(f, size, limit_pages=MAX_PAGES)
-        if sc.errors or sc.duplicates:
-            errors = list(sc.errors) + tarvol.duplicate_errors(sc)
-            return sc, [], {}, errors
-        order, sources, problems = tarvol.resolve(sc)
-        return sc, order, sources, problems
-
-
 # ------------------------------------------------------------------- plumbing
 
 def _json_response(start_response, status, obj, headers=None):
@@ -165,13 +117,19 @@ def _html_response(start_response, body, status="200 OK"):
     return [data]
 
 
-def _reject(start_response, status, report, checks=None, extra=None):
+def _reject(start_response, status, report, extra=None):
     payload = {"ok": False, "error": report}
-    if checks:
-        payload["checks"] = checks
     if extra:
         payload.update(extra)
     return _json_response(start_response, status, payload)
+
+
+def _not_found(start_response, msg=b"not found or expired\n"):
+    start_response("404 Not Found", [
+        ("Content-Type", "text/plain; charset=utf-8"),
+        ("Content-Length", str(len(msg))),
+    ])
+    return [msg]
 
 
 # ------------------------------------------------------------------------ UI
@@ -186,20 +144,26 @@ PAGE = """<!doctype html>
 :root {{ color-scheme: light dark; font-family: system-ui, "Noto Sans CJK SC", "PingFang SC", sans-serif; }}
 body {{ margin:0; background:#f6f5f2; color:#1c1b19; }}
 @media (prefers-color-scheme: dark) {{ body {{ background:#151412; color:#eae7e2; }} }}
-main {{ max-width:54rem; margin:0 auto; padding:2rem 1.25rem 4rem; }}
+main {{ max-width:60rem; margin:0 auto; padding:2rem 1.25rem 4rem; }}
 h1 {{ font-size:1.45rem; margin:0 0 .3rem; letter-spacing:.01em; }}
+h2 {{ font-size:1.05rem; margin:1.4rem 0 .5rem; }}
 .sub {{ opacity:.7; margin:.2rem 0 1.4rem; }}
 .card {{ border:1px solid rgba(127,127,127,.28); border-radius:.8rem; padding:1.1rem 1.2rem; margin:1rem 0; }}
 label {{ display:block; font-weight:600; margin-bottom:.45rem; }}
 input[type=file] {{ width:100%; }}
-button,a.btn {{ display:inline-block; font:inherit; padding:.55rem 1.05rem; border-radius:.55rem;
+button,a.btn {{ display:inline-block; font:inherit; padding:.5rem 1rem; border-radius:.55rem;
   border:1px solid rgba(127,127,127,.4); background:rgba(127,127,127,.12); color:inherit;
   text-decoration:none; cursor:pointer; }}
 button:disabled {{ opacity:.45; cursor:not-allowed; }}
 .meta {{ font-variant-numeric:tabular-nums; }}
 .err {{ color:#c03028; }}
+.badcard {{ border-color:rgba(192,48,40,.55); }}
 .ok {{ color:#227a46; font-weight:600; }}
 .mono {{ font-family:ui-monospace,"DejaVu Sans Mono",monospace; font-size:.9em; word-break:break-all; }}
+table {{ border-collapse:collapse; width:100%; margin:.4rem 0 0; }}
+th,td {{ text-align:left; padding:.35rem .5rem; border-bottom:1px solid rgba(127,127,127,.22);
+  font-variant-numeric:tabular-nums; vertical-align:top; }}
+th {{ font-size:.85rem; opacity:.7; font-weight:600; }}
 ul {{ margin:.35rem 0 0; padding-left:1.2rem; }}
 li {{ margin:.15rem 0; }}
 .progress {{ height:.5rem; border-radius:.3rem; overflow:hidden; background:rgba(127,127,127,.2); }}
@@ -215,19 +179,21 @@ li {{ margin:.15rem 0; }}
 
 def ui_page():
     body = """
-<h1>拓片卷 · 阅图补齐</h1>
-<p class="sub">上传只含普通文件与硬链接的未压缩 USTAR 卷，把每页落成自己的普通文件，
-正文逐字节不变；成品仍是未压缩 USTAR。链接可以指向后面的条目，也可以沿别的链接找到正文。</p>
+<h1>交接镜像 · 分卷台</h1>
+<p class="sub">扫描站把几次交接的未压缩 USTAR 卷接成一份镜像。上传后查看各卷的起止偏移；
+完好的卷可逐个下载（硬链接只在同一卷内找目标）。卷尾是两个连续的 512 字节全零块，
+卷间多出的零块留在原镜像里。边界已确认的卷，正文里即使嵌着完整的 TAR 也不另拆；
+坏头使边界无法确定时，会标出坏头偏移，并把其后紧跟双零块且能独立通过校验的卷列为候选。</p>
 
 <div class="card">
   <form id="f" novalidate>
-    <label for="v">卷文件（.tar）</label>
-    <input id="v" name="volume" type="file" accept=".tar,application/x-tar">
+    <label for="v">镜像文件（.tar / .img）</label>
+    <input id="v" name="image" type="file" accept=".tar,.img,application/x-tar">
     <p class="meta sub" id="fstat">未选择文件。</p>
-    <button id="go" type="submit" disabled>转换</button>
-    <button id="again" type="button" hidden>换一卷继续</button>
+    <button id="go" type="submit" disabled>扫描分卷</button>
+    <button id="again" type="button" hidden>换一份镜像</button>
   </form>
-  <p class="note">上传上限 {maxup}，页数上限 {maxpages}。处理过程不把整卷读进内存。</p>
+  <p class="note">上传上限 {maxup}。列卷与取卷都不把镜像正文读进内存。</p>
 </div>
 
 <div class="card" id="out" hidden>
@@ -258,15 +224,75 @@ function fmt(n) {{
   while (v >= 1024 && i < u.length - 1) {{ v /= 1024; i++; }}
   return (i ? v.toFixed(1) : v.toFixed(0)) + ' ' + u[i];
 }}
+function off(n) {{ return `${{n.toLocaleString()}} (0x${{n.toString(16)}})`; }}
 function para(text, cls) {{
   const p = document.createElement('p'); p.className = cls || 'meta';
   p.textContent = text; detail.append(p); return p;
+}}
+function head2(text) {{
+  const h = document.createElement('h2'); h.textContent = text; detail.append(h); return h;
+}}
+function problemList(problems) {{
+  const ul = document.createElement('ul');
+  for (const c of problems) {{
+    const li = document.createElement('li'); li.className = 'mono';
+    let s = `${{c.code}} · `;
+    s += c.member ? `${{c.member}} · ` : '（无成员）· ';
+    s += c.offset != null ? `偏移 ${{c.offset}} · ` : '偏移 — · ';
+    s += c.message;
+    li.textContent = s; ul.append(li);
+  }}
+  return ul;
+}}
+function volTable(rows, caption, showStatus) {{
+  head2(caption);
+  const t = document.createElement('table');
+  const heads = showStatus
+    ? ['卷', '起始偏移', '结束偏移', '字节', '条目', '状态', '下载']
+    : ['候选', '起始偏移', '结束偏移', '字节', '条目', '重叠', '下载'];
+  const tr = document.createElement('tr');
+  for (const h of heads) {{ const th = document.createElement('th'); th.textContent = h; tr.append(th); }}
+  t.append(tr);
+  for (const r of rows) {{
+    const tr = document.createElement('tr');
+    const cells = showStatus
+      ? ['#' + r.index, off(r.start), off(r.end), r.bytes.toLocaleString(), r.entries]
+      : ['#' + r.seq, off(r.start), off(r.end), r.bytes.toLocaleString(), r.entries,
+         r.overlap ? '是' : '否'];
+    for (const c of cells) {{
+      const td = document.createElement('td'); td.className = 'mono'; td.textContent = c; tr.append(td);
+    }}
+    if (showStatus) {{
+      const td = document.createElement('td');
+      td.textContent = r.intact ? '完好' : '未通过校验';
+      td.className = r.intact ? 'ok' : 'err';
+      tr.append(td);
+    }}
+    const td = document.createElement('td');
+    if (r.download_url) {{
+      const a = document.createElement('a'); a.className = 'btn';
+      a.href = r.download_url; a.setAttribute('download', r.filename);
+      a.textContent = '下载'; td.append(a);
+    }} else {{
+      td.textContent = '—';
+    }}
+    tr.append(td);
+    t.append(tr);
+    if (r.names && r.names.length) {{
+      const nr = document.createElement('tr');
+      const nt = document.createElement('td'); nt.colSpan = heads.length;
+      nt.className = 'note mono';
+      nt.textContent = '成员预览：' + r.names.join(', ') + (r.entries > r.names.length ? ' …' : '');
+      nr.append(nt); t.append(nr);
+    }}
+  }}
+  detail.append(t);
 }}
 
 form.addEventListener('submit', (e) => {{
   e.preventDefault();
   if (!file) return;
-  const fd = new FormData(); fd.append('volume', file, file.name);
+  const fd = new FormData(); fd.append('image', file, file.name);
   const xhr = new XMLHttpRequest();
   btn.disabled = true; again.hidden = true;
   out.hidden = false; detail.textContent = ''; status.textContent = '';
@@ -284,66 +310,81 @@ form.addEventListener('submit', (e) => {{
     if (!r) {{ para('服务器返回无法解析（HTTP ' + xhr.status + '）', 'err'); return; }}
     if (!r.ok) {{
       const err = r.error || {{}};
-      para(`这卷不给下载：${{err.message || err.code || '未知原因'}}`, 'err');
-      if (err.member) para('成员：' + err.member, 'mono');
+      para(`这份镜像无法扫描：${{err.message || err.code || '未知原因'}}`, 'err');
       if (err.offset != null) para('字节偏移：' + err.offset, 'mono');
-      if (err.detail && Object.keys(err.detail).length)
-        para('详情：' + JSON.stringify(err.detail, null, 2), 'mono');
-      if (r.checks && r.checks.length) {{
-        para('扫描发现的问题：');
-        const ul = document.createElement('ul');
-        for (const c of r.checks) {{
-          const li = document.createElement('li'); li.className = 'mono';
-          let s = `${{c.code}} · `;
-          s += c.member ? `${{c.member}} · ` : '（无成员）· ';
-          s += c.offset != null ? `偏移 ${{c.offset}} · ` : '偏移 — · ';
-          s += c.message;
-          li.textContent = s; ul.append(li);
-        }}
-        detail.append(ul);
-      }}
       return;
     }}
-    para(`转换完成：${{r.pages}} 页，成品 ${{r.output_bytes.toLocaleString()}} 字节（${{fmt(r.output_bytes)}}）。`, 'ok');
-    para(`空闲 ${{r.free_bytes.toLocaleString()}} 字节 · 需要 ${{r.output_bytes.toLocaleString()}} 字节 · 余 ${{r.remaining.toLocaleString()}} 字节`);
-    const a = document.createElement('a'); a.className = 'btn';
-    a.href = r.download_url; a.setAttribute('download', r.filename);
-    a.textContent = `下载 ${{r.filename}}`;
-    const p = document.createElement('p'); p.append(a); detail.append(p);
+    para(`镜像 ${{r.image_bytes.toLocaleString()}} 字节（${{fmt(r.image_bytes)}}）· ` +
+         `确认卷 ${{r.volumes.length}} · 候选 ${{r.candidates.length}}` +
+         (r.padding_bytes ? ` · 卷间零块 ${{fmt(r.padding_bytes)}}` : ''), 'ok');
+    if (r.volumes.length) {{
+      volTable(r.volumes, '确认的卷', true);
+      for (const v of r.volumes) {{
+        if (v.problems && v.problems.length) {{
+          para(`卷 #${{v.index}} 的问题：`, 'err');
+          detail.append(problemList(v.problems));
+        }}
+      }}
+    }} else if (!r.bad_header) {{
+      para('镜像里没有找到任何卷。');
+    }}
+    if (r.bad_header) {{
+      const b = r.bad_header;
+      const div = document.createElement('div');
+      div.className = 'card badcard';
+      const p = document.createElement('p'); p.className = 'err';
+      p.textContent = `坏头偏移 ${{off(b.offset)}} · ${{b.code}} · ${{b.message}}`;
+      div.append(p);
+      if (b.member) {{
+        const m = document.createElement('p'); m.className = 'mono';
+        m.textContent = '成员：' + b.member; div.append(m);
+      }}
+      if (b.volume_start != null) {{
+        const m = document.createElement('p'); m.className = 'mono';
+        m.textContent = `所在卷起于 ${{off(b.volume_start)}}，坏头前已读出 ${{b.entries_before}} 个条目；该卷边界无法确定。`;
+        div.append(m);
+      }}
+      detail.append(div);
+    }}
+    if (r.candidates.length) {{
+      para('坏头之后、紧跟双零块且能独立通过校验的卷列为候选。候选范围可能互相重叠；' +
+           '选中哪个就只下载该范围的原字节。', 'note');
+      volTable(r.candidates, '候选卷', false);
+      if (r.candidate_search_truncated)
+        para('候选搜索超出工作量预算，列表可能不全。', 'err');
+    }} else if (r.bad_header) {{
+      para('坏头之后没有找到能通过校验的候选卷。', 'note');
+    }}
   }});
   xhr.addEventListener('error', () => {{ prog.hidden = true; status.textContent = '上传失败（网络中断）'; btn.disabled = false; }});
   xhr.addEventListener('abort', () => {{ prog.hidden = true; status.textContent = '已取消'; btn.disabled = false; }});
-  xhr.open('POST', 'api/convert');
+  xhr.open('POST', 'api/scan');
   xhr.send(fd);
 }});
 </script>
-""".format(maxup=human_bytes(MAX_UPLOAD), maxpages="{:d}".format(MAX_PAGES))
+""".format(maxup=human_bytes(MAX_UPLOAD))
     return PAGE.format(title=APP_TITLE, body=body)
 
 
 # ------------------------------------------------------------------- handlers
 
-def handle_convert(environ, start_response):
+def handle_scan(environ, start_response):
     try:
-        return _handle_convert(environ, start_response)
+        return _handle_scan(environ, start_response)
     except multipart.BadRequest as exc:
         return _reject(start_response, "400 Bad Request",
                        {"code": "bad-upload", "message": str(exc),
                         "member": None, "offset": None, "detail": {}})
-    except tarvol.TarError as exc:
-        return _reject(start_response, "422 Unprocessable Entity",
-                       exc.report())
 
 
-def _handle_convert(environ, start_response):
-    tmp_dir = tempfile.mkdtemp(prefix="upload-", dir=TMP_DIR)
-    up_path = os.path.join(tmp_dir, "volume.tar")
-    out_path = os.path.join(tmp_dir, "filled.tar")
+def _handle_scan(environ, start_response):
+    tmp_dir = tempfile.mkdtemp(prefix="image-", dir=TMP_DIR)
+    up_path = os.path.join(tmp_dir, "image.tar")
     try:
         with open(up_path, "wb") as up:
             length = [0]
 
-            def on_volume(part, reader):
+            def on_image(part, reader):
                 while True:
                     data = reader.read(CHUNK)
                     if not data:
@@ -351,78 +392,86 @@ def _handle_convert(environ, start_response):
                     length[0] += len(data)
                     if length[0] > MAX_UPLOAD:
                         raise multipart.BadRequest(
-                            "volume is larger than the %d byte upload limit"
+                            "image is larger than the %d byte upload limit"
                             % MAX_UPLOAD)
                     up.write(data)
-            multipart.parse(environ, {"volume": on_volume})
+            multipart.parse(environ, {"image": on_image})
             up.flush()
             os.fsync(up.fileno())
 
         size = length[0]
-        # Keep an fd for scanning; the file stays open while we work.
-        up_fd = os.open(up_path, os.O_RDONLY)
-        try:
-            free = free_space(TMP_DIR)
-            sc, order, sources, errors = inspect_upload(up_fd, size)
-            if errors:
-                given = [e.report() for e in errors]
-                return _reject(
-                    start_response, "422 Unprocessable Entity", given[0],
-                    checks=(given if len(given) > 1 else None),
-                    extra={"input_bytes": size})
-            lay = tarvol.layout(sc, order, sources)
-            needed = tarvol.output_size(lay)
-            if len(order) == 0:
-                return _reject(start_response, "422 Unprocessable Entity", {
-                    "code": "empty", "message": "volume contains no pages",
-                    "member": None, "offset": None, "detail": {}})
-            if needed > free:
-                return _reject(start_response, "422 Unprocessable Entity", {
-                    "code": "no-space",
-                    "message": "成品所需空间超过剩余空间，不提供下载",
-                    "member": None, "offset": None,
-                    "detail": {"needed": needed, "free": free,
-                               "input_bytes": size}})
-            # buffering=0 matters: it keeps conversion to exactly one
-            # CHUNK buffer plus the file descriptor's own small cache.
-            with os.fdopen(os.dup(up_fd), "rb", buffering=0) as src, \
-                    open(out_path, "w+b", buffering=0) as out:
-                written = tarvol.build(src, out, lay, chunk=CHUNK)
-                out.flush()
-                os.fsync(out.fileno())
-            if written != needed:
-                return _reject(start_response, "500 Internal Server Error", {
-                    "code": "internal",
-                    "message": "成品字节数与承诺不符，未提供下载",
-                    "member": None, "offset": None,
-                    "detail": {"expected": needed, "written": written}})
-        finally:
-            os.close(up_fd)
+        if size == 0:
+            return _reject(start_response, "422 Unprocessable Entity", {
+                "code": "empty", "message": "the uploaded image is empty",
+                "member": None, "offset": None, "detail": {}})
 
-        # Hand the finished file over to a job; the fd outlives the dir.
-        out_fd = os.open(out_path, os.O_RDONLY)
-        job = Job(secrets.token_urlsafe(16), out_fd, written, len(order),
-                  free, time.time() + JOB_TTL)
-        store_job(job)
+        with os.fdopen(os.open(up_path, os.O_RDONLY), "rb", buffering=0) as f:
+            scan = tarvol.scan_image(f, size)
+
+        job_id = secrets.token_urlsafe(16)
+        ranges = {}
+        volumes = []
+        for v in scan.volumes:
+            item = {
+                "index": v.index,
+                "start": v.start,
+                "end": v.end,
+                "bytes": v.end - v.start,
+                "entries": v.entry_count,
+                "names": [tarvol.disp(n) for n in v.names],
+                "intact": v.intact,
+                "problems": [p.report() for p in v.problems],
+            }
+            if v.intact:
+                token = "v%d" % v.index
+                filename = "volume-%02d-%d-%d.tar" % (v.index, v.start, v.end)
+                ranges[token] = (v.start, v.end, filename)
+                item["download_url"] = "api/download/%s/%s" % (job_id, token)
+                item["filename"] = filename
+            volumes.append(item)
+
+        candidates = []
+        for i, c in enumerate(scan.candidates):
+            overlap = any(
+                j != i and c.start < o.end and o.start < c.end
+                for j, o in enumerate(scan.candidates))
+            token = "c%d-%d" % (c.start, c.end)
+            filename = "candidate-%d-%d.tar" % (c.start, c.end)
+            ranges[token] = (c.start, c.end, filename)
+            candidates.append({
+                "seq": i,
+                "start": c.start,
+                "end": c.end,
+                "bytes": c.end - c.start,
+                "entries": c.entry_count,
+                "names": [tarvol.disp(n) for n in c.names],
+                "overlap": overlap,
+                "download_url": "api/download/%s/%s" % (job_id, token),
+                "filename": filename,
+            })
+
+        bad = None
+        if scan.bad is not None:
+            bad = scan.bad.report()
+            if scan.bad_context:
+                bad.update(scan.bad_context)
+
+        # The image stays available for downloads as an open, unlinked fd.
+        job_fd = os.open(up_path, os.O_RDONLY)
+        store_job(Job(job_id, job_fd, size, ranges, time.time() + JOB_TTL))
         return _json_response(start_response, "200 OK", {
             "ok": True,
-            "pages": len(order),
-            "output_bytes": written,
-            "free_bytes": free,
-            "remaining": free - written,
-            "filename": "pages-filled.tar",
-            "download_url": "api/download/" + job.id,
-            "names": [tarvol.disp(n) for n in order],
+            "image_id": job_id,
+            "image_bytes": size,
+            "volumes": volumes,
+            "bad_header": bad,
+            "candidates": candidates,
+            "candidate_search_truncated": scan.search_truncated,
+            "padding_bytes": scan.padding_bytes,
         })
     finally:
-        # Upload bytes are gone as soon as the conversion ends: success or
-        # rejection, another volume can be processed immediately.
         try:
             os.remove(up_path)
-        except OSError:
-            pass
-        try:
-            os.remove(out_path)
         except OSError:
             pass
         try:
@@ -431,46 +480,41 @@ def _handle_convert(environ, start_response):
             pass
 
 
-def handle_download(environ, start_response, job_id):
+def handle_download(environ, start_response, job_id, token):
     job = take_job(job_id)
     if job is None:
-        body = b"not found or expired\n"
-        start_response("404 Not Found", [
-            ("Content-Type", "text/plain; charset=utf-8"),
-            ("Content-Length", str(len(body))),
-        ])
-        return [body]
+        return _not_found(start_response)
+    rng = job.ranges.get(token)
+    if rng is None:
+        return _not_found(start_response, b"no such volume or candidate\n")
+    start, end, filename = rng
+    length = end - start
     start_response("200 OK", [
         ("Content-Type", "application/x-tar"),
-        ("Content-Length", str(job.size)),
-        ("Content-Disposition", 'attachment; filename="pages-filled.tar"'),
+        ("Content-Length", str(length)),
+        ("Content-Disposition", 'attachment; filename="%s"' % filename),
         ("Cache-Control", "no-store"),
     ])
 
     def stream():
         buf = bytearray(CHUNK)
-        view = memoryview(buf)
-        off = 0
-        try:
-            while True:
-                n = os.pread(job.fd, len(buf), off)
-                if not n:
-                    break
-                yield n
-                off += len(n)
-        finally:
-            drop_job(job_id, job)
+        off = start
+        left = length
+        while left > 0:
+            data = os.pread(job.fd, min(len(buf), left), off)
+            if not data:
+                break
+            yield data
+            off += len(data)
+            left -= len(data)
 
     return stream()
 
 
 def handle_info(environ, start_response):
-    free = free_space(TMP_DIR)
     return _json_response(start_response, "200 OK", {
-        "free_bytes": free,
-        "free_human": human_bytes(free),
         "max_upload_bytes": MAX_UPLOAD,
-        "max_pages": MAX_PAGES,
+        "job_ttl_seconds": JOB_TTL,
     })
 
 
@@ -484,20 +528,17 @@ def application(environ, start_response):
             return _html_response(start_response, ui_page())
         if method == "GET" and path == "/api/info":
             return handle_info(environ, start_response)
-        if method == "POST" and path == "/api/convert":
-            return handle_convert(environ, start_response)
+        if method == "POST" and path == "/api/scan":
+            return handle_scan(environ, start_response)
         if method == "GET" and path.startswith("/api/download/"):
-            return handle_download(environ, start_response,
-                                   path[len("/api/download/"):].strip("/"))
+            rest = path[len("/api/download/"):]
+            job_id, _, token = rest.partition("/")
+            return handle_download(environ, start_response, job_id, token)
         if method == "GET" and path == "/healthz":
             start_response("200 OK", [("Content-Type", "text/plain"),
                                       ("Content-Length", "2")])
             return [b"ok"]
-        body = b"not found\n"
-        start_response("404 Not Found", [
-            ("Content-Type", "text/plain; charset=utf-8"),
-            ("Content-Length", str(len(body)))])
-        return [body]
+        return _not_found(start_response, b"not found\n")
     except Exception:
         traceback.print_exc()
         return _json_response(start_response, "500 Internal Server Error", {
@@ -520,14 +561,6 @@ def main():
 
         def log_message(self, fmt, *args):
             sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
-
-        def finish(self):
-            # Keep-alive: drain a small leftover request; otherwise close.
-            try:
-                if not self.wfile.closed:
-                    self.wfile.flush()
-            except OSError:
-                pass
 
     httpd = make_server("0.0.0.0", int(os.environ.get("PORT", "8080")),
                         application, server_class=Server,

@@ -1,1 +1,1 @@
-"""USTAR page-fill service."""
+"""USTAR handover-image splitting service."""

@@ -1,4 +1,4 @@
-"""HTTP-level tests: upload, reject, measure memory, download.
+"""HTTP-level tests: upload an image, list volumes, download ranges, memory.
 
 Run with:  python3 -m unittest discover -s tests -v
 """
@@ -23,6 +23,8 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
 from app import samplevol, tarvol  # noqa: E402
+
+BLOCK = 512
 
 
 def _free_port():
@@ -79,12 +81,12 @@ class Server:
         boundary = "----testboundary123"
         with open(path, "rb") as f:
             payload = f.read()
-        head = ("--%s\r\nContent-Disposition: form-data; name=\"volume\"; "
+        head = ("--%s\r\nContent-Disposition: form-data; name=\"image\"; "
                 "filename=\"%s\"\r\nContent-Type: application/x-tar\r\n\r\n"
                 % (boundary, os.path.basename(path))).encode()
         tail = ("\r\n--%s--\r\n" % boundary).encode()
         body = head + payload + tail
-        return self.request("POST", "/api/convert", body=body, headers={
+        return self.request("POST", "/api/scan", body=body, headers={
             "Content-Type": "multipart/form-data; boundary=" + boundary,
             "Content-Length": str(len(body)),
         })
@@ -106,23 +108,31 @@ class Server:
         except subprocess.TimeoutExpired:
             self.proc.kill()
             self.proc.wait()
+        if self.proc.stdout:
+            self.proc.stdout.close()
 
 
-def build_tar(entries):
-    """entries: (name, data, typeflag, linkname)."""
-    b = io.BytesIO()
-    with tarfile.open(fileobj=b, mode="w",
-                      format=tarfile.USTAR_FORMAT) as t:
-        for name, data, typ, link in entries:
-            ti = tarfile.TarInfo(name)
-            ti.type = typ
-            ti.linkname = link
-            if typ in (b"0", b"\0"):
-                ti.size = len(data)
-                t.addfile(ti, io.BytesIO(data))
-            else:
-                t.addfile(ti)
-    return b.getvalue()
+def make_volume(entries, tail_blocks=2):
+    """One volume: (name, data, typeflag, linkname) entries plus the
+    two-block zero marker (tail_blocks zero blocks, default exactly two)."""
+    out = io.BytesIO()
+    for name, data, typ, link in entries:
+        size = len(data) if typ in (b"0", b"\0") else 0
+        out.write(samplevol.header(name, size, typ, link))
+        if data:
+            out.write(data)
+            pad = (-len(data)) % BLOCK
+            if pad:
+                out.write(b"\0" * pad)
+    out.write(b"\0" * BLOCK * tail_blocks)
+    return out.getvalue()
+
+
+def corrupt_header(block, flip=0xFF):
+    """A 512-byte header block whose checksum no longer matches."""
+    bad = bytearray(block)
+    bad[0] ^= flip
+    return bytes(bad)
 
 
 def members_of(raw):
@@ -134,179 +144,292 @@ def members_of(raw):
         return out
 
 
-class TestConversionHTTP(unittest.TestCase):
+class TestListing(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmp = tempfile.mkdtemp(prefix="pf-test-")
+        cls.tmp = tempfile.mkdtemp(prefix="split-test-")
         cls.server = Server(cls.tmp)
-        cls.sample_path = os.path.join(cls.tmp, "sample.tar")
-        samplevol.build_sample(cls.sample_path)
-        cls.sample_body = None
-        with tarfile.open(cls.sample_path) as t:
-            cls.sample_body = t.extractfile("page-04.tif").read()
 
     @classmethod
     def tearDownClass(cls):
         cls.server.close()
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def test_sample_converts_to_four_regular_pages(self):
-        status, _, body = self.server.upload(self.sample_path)
-        self.assertEqual(status, 200, body[:300])
-        info = json.loads(body)
-        self.assertTrue(info["ok"])
-        self.assertEqual(info["pages"], 4)
-        self.assertEqual(info["filename"], "pages-filled.tar")
-        # 4 headers + 4 bodies + trailer, rounded up to a record
-        expect = 4 * 512 + 4 * 67108864 + 2 * 512
-        expect = (expect + 10239) // 10240 * 10240
-        self.assertEqual(info["output_bytes"], expect)
-        self.assertLess(info["output_bytes"], info["free_bytes"])
-        self.assertEqual(info["remaining"],
-                         info["free_bytes"] - info["output_bytes"])
+    def _scan(self, raw, name="image.tar"):
+        p = os.path.join(self.tmp, name)
+        with open(p, "wb") as f:
+            f.write(raw)
+        status, _, body = self.server.upload(p)
+        return status, json.loads(body)
 
-        status, headers, raw = self.server.download(info["download_url"])
+    def test_ui_page_loads(self):
+        status, headers, body = self.server.request("GET", "/")
         self.assertEqual(status, 200)
-        self.assertEqual(headers["Content-Type"], "application/x-tar")
-        self.assertEqual(len(raw), info["output_bytes"])
+        self.assertIn("text/html", headers["Content-Type"])
+        self.assertIn("分卷台".encode("utf-8"), body)
+
+    def test_scan_lists_volumes_with_exact_offsets(self):
+        v0 = make_volume([("m/index.txt", b"idx\n", b"0", ""),
+                          ("m/notes.txt", b"n" * 600, b"0", "")])
+        v1 = make_volume([("p-01.tif", b"", b"1", "p-02.tif"),
+                          ("p-02.tif", b"", b"1", "p-03.tif"),
+                          ("p-03.tif", b"P" * 4096, b"0", "")])
+        v2 = make_volume([("tail.bin", b"T" * 100, b"0", "")])
+        pad1 = b"\0" * 6 * BLOCK          # extra zero blocks between volumes
+        pad2 = b"\0" * 4 * BLOCK          # trailing padding at end of image
+        image = v0 + pad1 + v1 + v2 + pad2
+
+        status, info = self._scan(image, "offsets.tar")
+        self.assertEqual(status, 200)
+        self.assertTrue(info["ok"])
+        self.assertIsNone(info["bad_header"])
+        self.assertEqual(info["candidates"], [])
+        self.assertEqual(info["padding_bytes"], len(pad1) + len(pad2))
+
+        starts = [0,
+                  len(v0) + len(pad1),
+                  len(v0) + len(pad1) + len(v1)]
+        self.assertEqual(len(info["volumes"]), 3)
+        for i, vol in enumerate(info["volumes"]):
+            self.assertEqual(vol["index"], i)
+            self.assertEqual(vol["start"], starts[i])
+            self.assertTrue(vol["intact"], vol["problems"])
+            self.assertIn("download_url", vol)
+        self.assertEqual(info["volumes"][0]["end"], len(v0))
+        self.assertEqual(info["volumes"][1]["end"], starts[1] + len(v1))
+        self.assertEqual(info["volumes"][2]["end"], starts[2] + len(v2))
+        self.assertEqual(info["volumes"][0]["entries"], 2)
+        self.assertEqual(info["volumes"][1]["entries"], 3)
+
+        # Every intact volume downloads as exactly its original byte range.
+        for i, vol in enumerate(info["volumes"]):
+            status, headers, raw = self.server.download(vol["download_url"])
+            self.assertEqual(status, 200)
+            self.assertEqual(headers["Content-Type"], "application/x-tar")
+            self.assertEqual(len(raw), vol["bytes"])
+            self.assertEqual(raw, image[vol["start"]:vol["end"]])
+
+        # The downloaded volume keeps hard links as hard links (original
+        # bytes, not rewritten), and the bodies are intact.
+        got = members_of(image[starts[1]:starts[1] + len(v1)])
+        self.assertEqual([g[0] for g in got],
+                         ["p-01.tif", "p-02.tif", "p-03.tif"])
+        self.assertEqual(got[0][1], b"1")
+        self.assertEqual(got[1][1], b"1")
+        self.assertEqual(got[2][2], b"P" * 4096)
+
+    def test_embedded_tar_is_not_split(self):
+        inner = samplevol.inner_tar_bytes()
+        v = make_volume([("bundle/inner.tar", inner, b"0", ""),
+                         ("bundle/inner-copy.tar", b"", b"1",
+                          "bundle/inner.tar")])
+        status, info = self._scan(v, "embedded.tar")
+        self.assertEqual(status, 200)
+        # One confirmed volume; the inner TAR stays an ordinary payload.
+        self.assertEqual(len(info["volumes"]), 1)
+        self.assertEqual(info["volumes"][0]["entries"], 2)
+        self.assertTrue(info["volumes"][0]["intact"])
+        self.assertIsNone(info["bad_header"])
+        self.assertEqual(info["candidates"], [])
+
+        vol = info["volumes"][0]
+        status, _, raw = self.server.download(vol["download_url"])
+        self.assertEqual(raw, v)
         got = members_of(raw)
         self.assertEqual([g[0] for g in got],
-                         ["page-01.tif", "page-02.tif",
-                          "page-03.tif", "page-04.tif"])
-        digest = hashlib.sha256(self.sample_body).hexdigest()
-        for name, typ, data in got:
-            self.assertEqual(typ, b"0", "output pages must be regular files")
-            self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
-            self.assertEqual(len(data), 64 * 1024 * 1024)
+                         ["bundle/inner.tar", "bundle/inner-copy.tar"])
+        self.assertEqual(got[0][2], inner)
+        self.assertEqual(got[1][1], b"1")
 
-    def test_page_names_are_unique_and_ordered(self):
-        status, _, body = self.server.upload(self.sample_path)
-        info = json.loads(body)
-        self.assertEqual(info["names"], sorted(info["names"]))
-        self.assertEqual(len(set(info["names"])), 4)
+    def test_hard_links_resolve_within_one_volume_only(self):
+        # volA links to a name that only exists in volB: dangling for volA.
+        va = make_volume([("a-link.bin", b"", b"1", "shared.bin")])
+        vb = make_volume([("shared.bin", b"shared-data", b"0", "")])
+        image = va + vb
+        status, info = self._scan(image, "scope.tar")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(info["volumes"]), 2)
+        va_info, vb_info = info["volumes"]
+        self.assertFalse(va_info["intact"])
+        self.assertEqual(va_info["problems"][0]["code"], "dangling")
+        self.assertNotIn("download_url", va_info)
+        self.assertTrue(vb_info["intact"])
+        self.assertIn("download_url", vb_info)
 
-    def test_duplicate_name_is_rejected_with_offset(self):
-        raw = build_tar([("same.tif", b"one", b"0", ""),
-                         ("same.tif", b"two", b"0", "")])
-        p = os.path.join(self.tmp, "dup.tar")
-        open(p, "wb").write(raw)
-        status, _, body = self.server.upload(p)
+        # A defective volume offers no range; guessing its token 404s.
+        status, _, _ = self.server.download(
+            "api/download/%s/v0" % info["image_id"])
+        self.assertEqual(status, 404)
+        status, _, raw = self.server.download(vb_info["download_url"])
+        self.assertEqual(status, 200)
+        self.assertEqual(raw, vb)
+
+    def test_single_zero_block_terminator_is_a_defect(self):
+        vs = make_volume([("s.txt", b"x", b"0", "")], tail_blocks=1)
+        vn = make_volume([("n.txt", b"y", b"0", "")])
+        image = vs + vn
+        status, info = self._scan(image, "terminator.tar")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(info["volumes"]), 2)
+        self.assertFalse(info["volumes"][0]["intact"])
+        self.assertEqual(info["volumes"][0]["problems"][0]["code"],
+                         "terminator")
+        self.assertEqual(info["volumes"][0]["end"], len(vs))
+        self.assertTrue(info["volumes"][1]["intact"])
+        self.assertEqual(info["volumes"][1]["start"], len(vs))
+
+    def test_empty_image_is_rejected(self):
+        status, info = self._scan(b"", "empty.tar")
         self.assertEqual(status, 422)
-        err = json.loads(body)["error"]
-        self.assertEqual(err["code"], "duplicate")
-        self.assertEqual(err["member"], "same.tif")
-        self.assertEqual(err["offset"], 1024)
-        self.assertEqual(err["detail"]["first_offset"], 0)
+        self.assertEqual(info["error"]["code"], "empty")
 
-    def test_dangling_link_is_rejected_with_member_and_offset(self):
-        raw = build_tar([("good.tif", b"abc", b"0", ""),
-                         ("broken.tif", b"", b"1", "missing.tif")])
-        p = os.path.join(self.tmp, "dangling.tar")
-        open(p, "wb").write(raw)
-        status, _, body = self.server.upload(p)
-        self.assertEqual(status, 422)
-        err = json.loads(body)["error"]
-        self.assertEqual(err["code"], "dangling")
-        self.assertEqual(err["member"], "broken.tif")
-        self.assertEqual(err["offset"], 1024)
-
-    def test_link_cycle_is_rejected_with_offset(self):
-        raw = build_tar([("a.tif", b"", b"1", "b.tif"),
-                         ("b.tif", b"", b"1", "a.tif"),
-                         ("c.tif", b"body", b"0", "")])
-        p = os.path.join(self.tmp, "cycle.tar")
-        open(p, "wb").write(raw)
-        status, _, body = self.server.upload(p)
-        self.assertEqual(status, 422)
-        res = json.loads(body)
-        self.assertEqual(res["error"]["code"], "cycle")
-        # both links that loop are reported
-        self.assertEqual(len(res["checks"]), 2)
-        self.assertEqual(res["checks"][0]["offset"], 0)
-        self.assertEqual(res["checks"][1]["offset"], 512)
-
-    def test_bad_checksum_is_rejected_with_offset(self):
-        raw = bytearray(build_tar([("a.tif", b"abc", b"0", "")]))
-        raw[0] ^= 0xFF  # corrupt the name byte, leave checksum stale
-        p = os.path.join(self.tmp, "badsum.tar")
-        open(p, "wb").write(raw)
-        status, _, body = self.server.upload(p)
-        self.assertEqual(status, 422)
-        err = json.loads(body)["error"]
-        self.assertEqual(err["code"], "checksum")
-        self.assertEqual(err["offset"], 0)
-
-    def test_truncated_payload_is_rejected_with_offset(self):
-        raw = build_tar([("a.tif", b"X" * 4000, b"0", "")])
-        p = os.path.join(self.tmp, "trunc.tar")
-        open(p, "wb").write(raw[:2048])
-        status, _, body = self.server.upload(p)
-        self.assertEqual(status, 422)
-        err = json.loads(body)["error"]
-        self.assertEqual(err["code"], "truncated")
-        self.assertEqual(err["member"], "a.tif")
-        self.assertEqual(err["offset"], 0)
-        self.assertEqual(err["detail"]["declared_size"], 4000)
-
-    def test_rejection_keeps_service_usable(self):
-        raw = build_tar([("broken.tif", b"", b"1", "missing.tif")])
-        p = os.path.join(self.tmp, "reject-then-good.tar")
-        open(p, "wb").write(raw)
-        bad, _, _ = self.server.upload(p)
-        self.assertEqual(bad, 422)
-        good, _, body = self.server.upload(self.sample_path)
-        self.assertEqual(good, 200)
-        self.assertTrue(json.loads(body)["ok"])
-
-    def test_forward_link_and_chain(self):
-        raw = build_tar([("z-first.tif", b"", b"1", "z-second.tif"),
-                         ("z-second.tif", b"", b"1", "owns-body.tif"),
-                         ("owns-body.tif", b"payload!" * 100, b"0", "")])
-        p = os.path.join(self.tmp, "chain.tar")
-        open(p, "wb").write(raw)
-        status, _, body = self.server.upload(p)
+    def test_sample_image_scans_clean(self):
+        path = os.path.join(self.tmp, "sample-image.tar")
+        size = samplevol.build_sample(path, body_bytes=1024 * 1024)
+        status, _, body = self.server.upload(path)
         self.assertEqual(status, 200)
         info = json.loads(body)
-        status, _, raw_out = self.server.download(info["download_url"])
-        got = members_of(raw_out)
-        self.assertEqual([g[0] for g in got],
-                         ["z-first.tif", "z-second.tif", "owns-body.tif"])
-        for name, typ, data in got:
-            self.assertEqual(typ, b"0")
-            self.assertEqual(data, b"payload!" * 100)
+        self.assertTrue(info["ok"])
+        self.assertEqual(len(info["volumes"]), 3)
+        self.assertIsNone(info["bad_header"])
+        self.assertEqual(info["padding_bytes"], 6 * BLOCK)
+        for vol in info["volumes"]:
+            self.assertTrue(vol["intact"], vol["problems"])
+        self.assertEqual(info["volumes"][1]["entries"], 4)
+        self.assertEqual(info["volumes"][2]["entries"], 2)
+        with open(path, "rb") as f:
+            image = f.read()
+        self.assertEqual(len(image), size)
+        for vol in info["volumes"]:
+            status, _, raw = self.server.download(vol["download_url"])
+            self.assertEqual(status, 200)
+            self.assertEqual(raw, image[vol["start"]:vol["end"]])
 
-    def test_oversized_result_is_refused(self):
-        """If free space cannot hold the result, no download is offered."""
-        # A body large enough that four copies cannot fit. The service is
-        # asked to run with a tiny TMP_DIR volume via a hard limit.
-        raw = build_tar([("a.tif", b"x", b"1", "b.tif"),
-                         ("b.tif", b"y", b"1", "c.tif"),
-                         ("c.tif", b"z", b"1", "d.tif"),
-                         ("d.tif", b"q" * 4096, b"0", "")])
-        p = os.path.join(self.tmp, "big.tar")
-        open(p, "wb").write(raw)
-        # This one still fits; assert the arithmetic instead via the API.
+
+class TestBadHeader(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="split-bad-")
+        cls.server = Server(cls.tmp)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def _scan(self, raw, name="image.tar"):
+        p = os.path.join(self.tmp, name)
+        with open(p, "wb") as f:
+            f.write(raw)
         status, _, body = self.server.upload(p)
-        info = json.loads(body)
-        self.assertGreater(info["output_bytes"], os.path.getsize(p))
-        self.assertLessEqual(info["remaining"], info["free_bytes"])
+        return status, json.loads(body)
+
+    def test_bad_header_marks_offset_and_lists_candidates(self):
+        va = make_volume([("a/one.txt", b"A" * 100, b"0", "")])
+        # volB's second header is corrupted; its boundary is lost.
+        good_b = make_volume([("b/one.txt", b"1" * 100, b"0", ""),
+                              ("b/two.txt", b"2" * 100, b"0", "")])
+        bad_b = good_b[:1024] + corrupt_header(good_b[1024:1536]) \
+            + good_b[1536:]
+        vc = make_volume([("c/one.txt", b"C" * 100, b"0", "")])
+        image = va + bad_b + vc
+
+        status, info = self._scan(image, "bad.tar")
+        self.assertEqual(status, 200)
+        self.assertTrue(info["ok"])
+        # Only volA is confirmed; the walk stopped at the bad header.
+        self.assertEqual(len(info["volumes"]), 1)
+        self.assertEqual(info["volumes"][0]["start"], 0)
+        self.assertEqual(info["volumes"][0]["end"], len(va))
+
+        bad = info["bad_header"]
+        self.assertIsNotNone(bad)
+        self.assertEqual(bad["code"], "checksum")
+        self.assertEqual(bad["offset"], len(va) + 1024)
+        self.assertEqual(bad["volume_start"], len(va))
+        self.assertEqual(bad["entries_before"], 1)
+
+        # volC, sitting after the corrupted volume and ending in a
+        # double-zero block, passes validation on its own: one candidate.
+        self.assertEqual(len(info["candidates"]), 1)
+        cand = info["candidates"][0]
+        self.assertEqual(cand["start"], len(va) + len(bad_b))
+        self.assertEqual(cand["end"], len(va) + len(bad_b) + len(vc))
+        self.assertFalse(cand["overlap"])
+
+        # The candidate downloads as exactly its original bytes.
+        status, headers, raw = self.server.download(cand["download_url"])
+        self.assertEqual(status, 200)
+        self.assertEqual(raw, vc)
+        got = members_of(raw)
+        self.assertEqual(got, [("c/one.txt", b"0", b"C" * 100)])
+
+    def test_overlapping_candidates_download_exact_ranges(self):
+        # A bad header, then a valid volume T1 whose payload is itself a
+        # complete valid volume T2: both are candidates, and they overlap.
+        bad = corrupt_header(samplevol.header(b"bad/hdr.bin", 0))
+        t2 = make_volume([("inner/x.txt", b"inner-data!" * 10, b"0", "")])
+        t1 = make_volume([("outer/bundle.bin", t2, b"0", "")])
+        image = bad + t1
+
+        status, info = self._scan(image, "overlap.tar")
+        self.assertEqual(status, 200)
+        self.assertEqual(info["volumes"], [])
+        self.assertEqual(info["bad_header"]["offset"], 0)
+        self.assertEqual(len(info["candidates"]), 2)
+
+        outer, inner = info["candidates"]
+        self.assertEqual(outer["start"], BLOCK)
+        self.assertEqual(outer["end"], BLOCK + len(t1))
+        self.assertEqual(inner["start"], 2 * BLOCK)
+        self.assertEqual(inner["end"], 2 * BLOCK + len(t2))
+        self.assertTrue(outer["overlap"])
+        self.assertTrue(inner["overlap"])
+        # inner's range sits strictly inside outer's range.
+        self.assertLess(outer["start"], inner["start"])
+        self.assertLess(inner["end"], outer["end"])
+
+        # Whichever range the librarian picks, exactly those original
+        # bytes come back.
+        status, _, raw = self.server.download(outer["download_url"])
+        self.assertEqual(status, 200)
+        self.assertEqual(raw, t1)
+        status, _, raw = self.server.download(inner["download_url"])
+        self.assertEqual(status, 200)
+        self.assertEqual(raw, t2)
+        got = members_of(raw)
+        self.assertEqual(got, [("inner/x.txt", b"0", b"inner-data!" * 10)])
+
+    def test_no_candidates_when_nothing_valid_follows(self):
+        va = make_volume([("a.txt", b"a", b"0", "")])
+        bad = corrupt_header(samplevol.header(b"bad.bin", 0))
+        junk = b"\xAA" * 4 * BLOCK
+        image = va + bad + junk
+        status, info = self._scan(image, "nocand.tar")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(info["volumes"]), 1)
+        self.assertEqual(info["bad_header"]["offset"], len(va))
+        self.assertEqual(info["candidates"], [])
+
+    def test_trailing_partial_block_is_reported(self):
+        va = make_volume([("a.txt", b"a", b"0", "")])
+        image = va + b"\x01" * 100
+        status, info = self._scan(image, "partial.tar")
+        self.assertEqual(status, 200)
+        self.assertEqual(info["bad_header"]["code"], "trailing")
+        self.assertEqual(info["bad_header"]["offset"], len(va))
 
 
 class TestMemoryPeak(unittest.TestCase):
-    """Peak RSS during conversion and download stays within 32 MiB of idle."""
-
-    def _rss_growth(self, idle, peak):
-        self.assertIsNotNone(idle)
-        self.assertIsNotNone(peak)
-        return peak - idle
+    """Listing and fetching a 64 MiB-body image stays within +32 MiB RSS."""
 
     def test_peak_rss_growth_under_32_mib(self):
-        tmp = tempfile.mkdtemp(prefix="pf-mem-")
+        tmp = tempfile.mkdtemp(prefix="split-mem-")
         server = None
         try:
             server = Server(tmp)
-            sample = os.path.join(tmp, "sample.tar")
-            samplevol.build_sample(sample)
+            sample = os.path.join(tmp, "big-image.tar")
+            samplevol.build_sample(sample, body_bytes=64 * 1024 * 1024)
             time.sleep(0.8)  # let idle RSS settle
             idle = _vmhwm(server.proc.pid)
 
@@ -327,22 +450,27 @@ class TestMemoryPeak(unittest.TestCase):
             status, _, body = done["upload"]
             self.assertEqual(status, 200, body[:300])
             info = json.loads(body)
+            self.assertTrue(info["ok"])
+            self.assertEqual(len(info["volumes"]), 3)
             peaks.append(_vmhwm(server.proc.pid) or 0)
-            after_convert = _vmhwm(server.proc.pid)
 
-            status, headers, raw = server.download(info["download_url"])
-            self.assertEqual(status, 200)
-            self.assertEqual(len(raw), info["output_bytes"])
+            # Fetch the volume carrying the 64 MiB body, then the others.
+            for vol in sorted(info["volumes"], key=lambda v: -v["bytes"]):
+                status, headers, raw = server.download(vol["download_url"])
+                self.assertEqual(status, 200)
+                self.assertEqual(len(raw), vol["bytes"])
             after_download = _vmhwm(server.proc.pid)
 
             peak = max(peaks)
-            growth_convert = peak - idle
+            growth_scan = peak - idle
             growth_download = after_download - idle
-            print("\n  idle VmHWM=%d KiB, peak during convert+download=%d KiB,"
-                  " growth=%d KiB (%.1f MiB)"
-                  % (idle, peak, growth_convert, growth_convert / 1024.0))
-            self.assertLess(growth_convert, 32 * 1024,
-                            "peak RSS grew %.1f MiB" % (growth_convert / 1024.0))
+            print("\n  idle VmHWM=%d KiB, peak during scan=%d KiB, "
+                  "after downloads=%d KiB (growth %.1f / %.1f MiB)"
+                  % (idle, peak, after_download,
+                     growth_scan / 1024.0, growth_download / 1024.0))
+            self.assertLess(growth_scan, 32 * 1024,
+                            "scan peak RSS grew %.1f MiB"
+                            % (growth_scan / 1024.0))
             self.assertLess(growth_download, 32 * 1024,
                             "download peak RSS grew %.1f MiB"
                             % (growth_download / 1024.0))
@@ -352,37 +480,62 @@ class TestMemoryPeak(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
-class TestGrossRejections(unittest.TestCase):
-    """Cheap direct checks of the scan without an HTTP server."""
+class TestDirectScan(unittest.TestCase):
+    """Cheap checks of the scanner without an HTTP server."""
 
-    def test_directory_member_is_unsupported(self):
-        raw = build_tar([("dir/", b"", b"5", ""), ("p.tif", b"abc", b"0", "")])
-        p = tempfile.mktemp()
-        open(p, "wb").write(raw)
-        with open(p, "rb") as f:
-            sc = tarvol.scan(f, len(raw))
-        self.assertTrue(sc.errors)
-        self.assertEqual(sc.errors[0].code, "unsupported-type")
+    def _scan_bytes(self, raw):
+        with io.BytesIO(raw) as f:
+            return tarvol.scan_image(f, len(raw))
 
-    def test_trailing_garbage_after_end_marker(self):
-        raw = build_tar([("p.tif", b"abc", b"0", "")]) + b"\x01" * 512
-        p = tempfile.mktemp()
-        open(p, "wb").write(raw)
-        with open(p, "rb") as f:
-            sc = tarvol.scan(f, len(raw))
-        self.assertTrue(any(e.code == "trailing" for e in sc.errors))
+    def test_zero_run_between_volumes_belongs_to_no_volume(self):
+        va = make_volume([("a.txt", b"a", b"0", "")])
+        vb = make_volume([("b.txt", b"b", b"0", "")])
+        image = va + b"\0" * 9 * BLOCK + vb
+        sc = self._scan_bytes(image)
+        self.assertIsNone(sc.bad)
+        self.assertEqual(len(sc.volumes), 2)
+        self.assertEqual(sc.volumes[1].start, len(va) + 9 * BLOCK)
+        self.assertEqual(sc.padding_bytes, 9 * BLOCK)
 
-    def test_link_through_link_to_later_member(self):
-        raw = build_tar([("a", b"", b"1", "b"),
-                         ("b", b"", b"1", "c"),
-                         ("c", b"xyz", b"0", "")])
-        p = tempfile.mktemp()
-        open(p, "wb").write(raw)
-        with open(p, "rb") as f:
-            sc = tarvol.scan(f, len(raw))
-            order, sources, problems = tarvol.resolve(sc)
-        self.assertEqual(problems, [])
-        self.assertEqual(sources[b"a"], (512 * 2 + 512, 3, b"c", 3))
+    def test_link_chain_inside_one_volume_is_intact(self):
+        v = make_volume([("x", b"", b"1", "y"),
+                         ("y", b"", b"1", "z"),
+                         ("z", b"body", b"0", "")])
+        sc = self._scan_bytes(v)
+        self.assertEqual(len(sc.volumes), 1)
+        self.assertTrue(sc.volumes[0].intact)
+
+    def test_link_cycle_marks_volume_defective(self):
+        v = make_volume([("a", b"", b"1", "b"),
+                         ("b", b"", b"1", "a")])
+        sc = self._scan_bytes(v)
+        self.assertEqual(len(sc.volumes), 1)
+        self.assertFalse(sc.volumes[0].intact)
+        self.assertEqual(sc.volumes[0].problems[0].code, "cycle")
+
+    def test_duplicate_name_marks_volume_defective(self):
+        v = make_volume([("same", b"one", b"0", ""),
+                         ("same", b"two", b"0", "")])
+        sc = self._scan_bytes(v)
+        self.assertFalse(sc.volumes[0].intact)
+        self.assertEqual(sc.volumes[0].problems[0].code, "duplicate")
+        self.assertEqual(sc.volumes[0].problems[0].offset, 1024)
+
+    def test_unsupported_type_marks_volume_defective(self):
+        v = make_volume([("dir/", b"", b"5", ""),
+                         ("p.txt", b"p", b"0", "")])
+        sc = self._scan_bytes(v)
+        self.assertFalse(sc.volumes[0].intact)
+        self.assertEqual(sc.volumes[0].problems[0].code, "unsupported-type")
+
+    def test_truncated_payload_loses_boundary(self):
+        v = make_volume([("big.bin", b"B" * 4000, b"0", "")])
+        raw = v[:2048]  # cut inside the payload
+        sc = self._scan_bytes(raw)
+        self.assertEqual(sc.volumes, [])
+        self.assertIsNotNone(sc.bad)
+        self.assertEqual(sc.bad.code, "truncated")
+        self.assertEqual(sc.bad.offset, 0)
 
 
 if __name__ == "__main__":
